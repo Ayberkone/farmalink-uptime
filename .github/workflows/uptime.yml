@@ -1,0 +1,68 @@
+# Outside uptime check for www + API /health (SYSR-1 F3, 1 Dec 2026).
+# Why a separate PUBLIC repo: the Farmalink repos are private and their GitHub-hosted
+# minutes are blocked (billing), and their self-hosted runner is the office Mac — so when
+# the Mac sleeps nothing watches prod. Public repos get hosted minutes free.
+# Alerts: Telegram on change only (down → 🔴, recovered → 🟢), state kept in the Actions
+# cache; the run also FAILS while something is down, so GitHub's own failure e-mail is a
+# second channel. Secrets: TG_BOT_TOKEN, TG_CHAT_ID.
+name: uptime
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # GitHub may delay schedules a few minutes — fine for this
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send a test Telegram message"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: write   # re-enable self so the 60-day-inactivity rule never switches the cron off
+concurrency: { group: uptime, cancel-in-progress: false }
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keep schedule enabled
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/uptime.yml/enable" || echo "::warning::enable call failed"
+      - name: Restore last state
+        uses: actions/cache/restore@v4
+        with: { path: state, key: "uptime-state-${{ github.run_id }}", restore-keys: "uptime-state-" }
+      - name: Probe
+        id: probe
+        run: |
+          out=$(scripts/check.sh); echo "$out"
+          mkdir -p state; prev=$(cat state/down 2>/dev/null || true)
+          now=$(grep -v '=up' <<<"$out" | cut -d= -f1 | tr '\n' ' ' | sed 's/ $//' || true)
+          echo "$now" > state/down
+          { echo "prev=$prev"; echo "now=$now"; echo "detail<<EOF"; echo "$out"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with: { path: state, key: "uptime-state-${{ github.run_id }}" }
+      - name: Telegram on change
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PREV: ${{ steps.probe.outputs.prev }}
+          NOW: ${{ steps.probe.outputs.now }}
+          DETAIL: ${{ steps.probe.outputs.detail }}
+          TEST: ${{ inputs.test_alert }}
+        run: |
+          msg=""
+          if [ "$TEST" = "true" ]; then msg="🧪 Dış kontrol (GitHub, Mac'ten bağımsız) test mesajı — durum:\n$DETAIL"
+          elif [ -n "$NOW" ] && [ "$NOW" != "$PREV" ]; then msg="🔴 Dış kontrol: ÇALIŞMIYOR → $NOW\n$DETAIL\n(2 deneme, 60 sn arayla)"
+          elif [ -z "$NOW" ] && [ -n "$PREV" ]; then msg="🟢 Dış kontrol: düzeldi ($PREV tekrar ayakta)"
+          fi
+          [ -z "$msg" ] && { echo "no change — no message"; exit 0; }
+          [ -z "$TG_BOT_TOKEN" ] && { echo "::error::TG secrets missing"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT_ID}" --data-urlencode "text=$(printf '%b' "$msg")")
+          echo "telegram HTTP $code"; [ "$code" = 200 ]
+      - name: Fail while down (GitHub failure e-mail = 2nd channel)
+        if: steps.probe.outputs.now != ''
+        run: |
+          echo "::error::down: ${{ steps.probe.outputs.now }}"; exit 1
